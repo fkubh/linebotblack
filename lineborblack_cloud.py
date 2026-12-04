@@ -14,7 +14,7 @@ from urllib.parse import quote
 from itertools import zip_longest
 
 from order_summary_v1 import (
-    Event, EventStore, LineOrderStore, generate_daily_summary, generate_unassigned_summary, parse_line_command, parse_rows, parse_line_order_text, merge_sheet_and_line_orders, orders_core_equal, extract_driver_info, detect_line_event_alias, PARSER_VERSION
+    Event, EventStore, LineOrderStore, generate_daily_summary, generate_unassigned_summary, parse_line_command, parse_rows, parse_line_order_text, merge_sheet_and_line_orders, orders_core_equal, parse_fields, extract_driver_info, detect_line_event_alias, PARSER_VERSION
 )
 
 from google.oauth2 import service_account
@@ -962,14 +962,18 @@ def _resolve_order_sheet_date(date_text):
     """支援 M/D 與 YYYY/M/D；未填年份時使用台北目前年份。"""
     full = re.search(r"(?<!\d)(20\d{2})\s*/\s*(\d{1,2})\s*/\s*(\d{1,2})(?!\d)", date_text)
     if full:
-        return int(full.group(1)), int(full.group(2)), int(full.group(3))
+        parts = (int(full.group(1)), int(full.group(2)), int(full.group(3)))
+        datetime(*parts)
+        return parts
 
     short = re.search(r"(?<!\d)(\d{1,2})\s*/\s*(\d{1,2})(?!\d)", date_text)
     if not short:
         raise ValueError("日期格式請輸入 M/D，例如：簡表 8/28；也可輸入 YYYY/M/D")
 
     year = datetime.now(ZoneInfo("Asia/Taipei")).year
-    return year, int(short.group(1)), int(short.group(2))
+    parts = (year, int(short.group(1)), int(short.group(2)))
+    datetime(*parts)
+    return parts
 
 
 def load_orders_for_date(date_text):
@@ -1671,11 +1675,6 @@ def normalize_account(value):
 
 def reply_blacklist(event, item, match_type):
 
-    try:
-        _record_bot_usage(event, f"黑名單查詢（{match_type}）")
-    except Exception:
-        pass
-
     name = item.get("name", "未提供")
     phone = display_phone(item.get("phone", []))
     plate = item.get("plate", "")
@@ -1729,16 +1728,17 @@ def reply_blacklist(event, item, match_type):
         TextSendMessage(text=reply_text)
     )
 
+    try:
+        _record_bot_usage(event, f"黑名單查詢（{match_type}）")
+    except Exception:
+        pass
+
+
 # =====================================================
 # 回覆特殊註記
 # =====================================================
 
 def reply_special_note(event, item, match_type):
-
-    try:
-        _record_bot_usage(event, f"特殊註記查詢（{match_type}）")
-    except Exception:
-        pass
 
     name = item.get("name", "未提供")
     phone = display_phone(item.get("phone", []))
@@ -1778,6 +1778,11 @@ def reply_special_note(event, item, match_type):
         event.reply_token,
         TextSendMessage(text=reply_text)
     )
+
+    try:
+        _record_bot_usage(event, f"特殊註記查詢（{match_type}）")
+    except Exception:
+        pass
 
 
 # =====================================================
@@ -2019,7 +2024,7 @@ def _initialize_storage():
         with _storage_lock:
             _storage_state.update(ready=True, last_error=None, next_retry=0.0)
         _log_boot_memory("after-sheet-init")
-        app.logger.warning("[STORAGE READY] orders and inbox ready")
+        app.logger.warning("[STORAGE READY] orders and inbox ready build=20261205-date-review-alert-first")
     except Exception as exc:
         with _storage_lock:
             _storage_state.update(ready=False, last_error=type(exc).__name__, next_retry=time.monotonic() + 60)
@@ -2255,7 +2260,7 @@ def _handle_message_business(event):
         try:
             line_bot_api.reply_message(
                 event.reply_token,
-                TextSendMessage(text=f"訂單解析器：{PARSER_VERSION}\n訂單保護：reliable-inbox-v2-worker-init")
+                TextSendMessage(text=f"訂單解析器：{PARSER_VERSION}\n訂單保護：20261205-date-review-alert-first")
             )
         except LineBotApiError as exc:
             if "Invalid reply token" in str(exc):
@@ -2295,132 +2300,7 @@ def _handle_message_business(event):
         app.logger.exception("[ORDER SAVE FAILED] event=%s error=%r", event_id or "(none)", exc)
         raise
 
-    # 每則訊息處理前確認 Google Sheet 快取；預設每 30 秒更新一次。
-    try:
-        load_driver_lists()
-    except Exception as exc:
-        app.logger.exception("讀取 Google Sheet 失敗：%s", exc)
-        # 若先前已有成功快取，繼續使用舊資料，避免 Google 暫時異常時 Bot 完全失效。
-        if not blocked_list and not special_notes:
-            return
-
-    if not text:
-        return
-
-
-    # =================================================
-    # ① 姓名
-    # =================================================
-
-    result = check_name(text)
-
-    if result:
-
-        result_type, item, match_type = result
-
-        if result_type == "blacklist":
-
-            reply_blacklist(
-                event,
-                item,
-                match_type
-            )
-
-        else:
-
-            reply_special_note(
-                event,
-                item,
-                match_type
-            )
-
-        return
-
-
-    # =================================================
-    # ② 車號
-    # =================================================
-
-    result = check_plate(text)
-
-    if result:
-
-        result_type, item, match_type = result
-
-        if result_type == "blacklist":
-
-            reply_blacklist(
-                event,
-                item,
-                match_type
-            )
-
-        else:
-
-            reply_special_note(
-                event,
-                item,
-                match_type
-            )
-
-        return
-
-
-    # =================================================
-    # ③ 電話
-    # =================================================
-
-    result = check_phone(text)
-
-    if result:
-
-        result_type, item, match_type = result
-
-        if result_type == "blacklist":
-
-            reply_blacklist(
-                event,
-                item,
-                match_type
-            )
-
-        else:
-
-            reply_special_note(
-                event,
-                item,
-                match_type
-            )
-
-        return
-
-
-    # =================================================
-    # ④ 匯款帳號
-    # =================================================
-
-    result = check_account(text)
-
-    if result:
-
-        result_type, item, match_type = result
-
-        if result_type == "blacklist":
-
-            reply_blacklist(
-                event,
-                item,
-                match_type
-            )
-
-        else:
-
-            reply_special_note(
-                event,
-                item,
-                match_type
-            )
-
+    if _reply_driver_alert(event, text):
         return
 
     # =================================================
@@ -2430,6 +2310,35 @@ def _handle_message_business(event):
     if handle_order_v1_command(event, text):
         return
 
+
+
+_driver_alerted_events = set()
+
+
+def _reply_driver_alert(event, text):
+    """Check live text before replaying old orders, reusing existing match rules."""
+    eid = _line_event_id(event)
+    if eid and eid in _driver_alerted_events:
+        return True
+    try:
+        load_driver_lists()
+    except Exception:
+        app.logger.exception("[DRIVER ALERT] list refresh failed")
+        if not blocked_list and not special_notes:
+            raise
+    for check in (check_name, check_plate, check_phone, check_account):
+        result = check(text)
+        if result:
+            result_type, item, match_type = result
+            if result_type == "blacklist":
+                reply_blacklist(event, item, match_type)
+            else:
+                reply_special_note(event, item, match_type)
+            if eid:
+                _driver_alerted_events.add(eid)
+            app.logger.warning("[DRIVER ALERT SENT] event=%s", eid or "(none)")
+            return True
+    return False
 
 
 def _order_event_time(event):
@@ -2464,6 +2373,14 @@ def _plan_reliable_order(event):
                          plate=cmd.get("plate", ""), note=cmd.get("note", ""), changes=cmd.get("changes", {})))
         return {"kind": "saved", "order_id": cmd["order_id"], "captured_only": True,
                 "reply": f"✅ {cmd['order_id']} 調度狀態已保存（{cmd['event_type']}）"}
+    if "出發日期" in text and "乘車人數" in text:
+        _, fields = parse_fields(text)
+        date_text = fields.get("出發日期", "")
+        try:
+            _resolve_order_sheet_date(date_text)
+        except ValueError:
+            return {"kind": "review", "detail": f"出發日期不合法或格式不明：{date_text}；請核對原文後補登",
+                    "captured_only": False}
     full = parse_line_order_text(text)
     captured_only = capture_line_activity(event, text)
     has_conflict = any(tab == BOT_EVENT_TAB and len(values) > 1 and values[1] == "conflict"
@@ -2543,7 +2460,11 @@ def handle_message(event):
                     return
             return _handle_message_business(event)
         return
+    # Receive durably first, then warn without waiting for old pending orders.
+    alert_sent = _reply_driver_alert(event, text)
     results = reliable_orders.drain(limit=3, budget=25)
+    if alert_sent:
+        return
     result = results.get(eid)
     if not result:
         return  # Durable receipt exists. Timer/manual replay will resume it.

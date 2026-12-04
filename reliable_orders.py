@@ -9,6 +9,7 @@ import re
 import time
 from datetime import datetime, timezone
 from itertools import zip_longest
+from sheets_runtime import SheetsBusy
 
 HEADERS = ['event_id', 'received_at', 'status', 'event_json', 'detail',
            'updated_at', 'attempts', 'result_json']
@@ -33,6 +34,7 @@ class ReliableOrders:
         self.refresh_needed = True
         self.last_run = None
         self.last_error = ''
+        self.retry_not_before = 0.0
         header = bot._ensure_sheet_tab(bot.BOT_RECORD_SHEET_ID, tab, HEADERS)
         if not header or header[0][:len(HEADERS)] != HEADERS:
             raise RuntimeError('Inbox header mismatch; use a new, dedicated inbox tab')
@@ -195,6 +197,8 @@ class ReliableOrders:
             raise
 
     def drain(self, limit=3, budget=25, refresh=False):
+        if time.monotonic() < self.retry_not_before:
+            return {}
         if refresh or self.refresh_needed:
             self.refresh()
         self.last_run = self.bot._taipei_now_iso()
@@ -207,6 +211,11 @@ class ReliableOrders:
                 break
             try:
                 results[eid] = self.process(eid)
+            except SheetsBusy as exc:
+                self.retry_not_before = time.monotonic() + exc.retry_after
+                self.last_error = type(exc).__name__
+                self.bot.app.logger.warning("[INBOX COOLDOWN] retry_after=%s event=%s", exc.retry_after, eid)
+                break
             except RetryLater:
                 break
             except Exception:
