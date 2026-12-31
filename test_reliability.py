@@ -414,7 +414,7 @@ class ReliabilityTests(unittest.TestCase):
         response = Mock(status_code=429, headers={'Retry-After': '90'})
         response.raise_for_status.side_effect = bot.requests.HTTPError('quota', response=response)
         with patch.object(bot.requests, 'request', return_value=response) as request, patch.object(bot.time, 'sleep') as sleep:
-            with self.assertRaises(bot.requests.HTTPError):
+            with self.assertRaises(bot.SheetsBusy):
                 bot._google_request('GET', 'https://sheets.googleapis.com/v4/spreadsheets/records', timeout=15)
             self.assertEqual(request.call_count, 1)
             self.assertFalse(sleep.called)

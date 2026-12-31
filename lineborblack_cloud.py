@@ -478,7 +478,9 @@ def _google_request(method, url, *, operation="Google API", retry=True, **kwargs
                 app.logger.warning("[SHEETS QUOTA] op=%s cooldown_seconds=%.0f", operation, wait)
                 if background and retry and attempt < attempts:
                     continue
-                response.raise_for_status()
+                # 429 means Google rejected the operation. Use the same
+                # cooldown path as the process-local quota guard.
+                raise SheetsBusy(wait)
             if response.status_code >= 500 and attempt < attempts:
                 time.sleep(min(10.0, GOOGLE_SHEET_RETRY_BASE_SECONDS * (2 ** (attempt - 1))) + random.random())
                 continue
@@ -1296,25 +1298,29 @@ def capture_line_activity(event, text):
     return False
 
 def _refresh_order_state_from_sheet():
-    """V1.6.11：查簡表前重新從永久 Google Sheet 載入最新狀態。
-
-    Render/Gunicorn 可能有不同 worker，各 worker 的記憶體快取不一定同步。
-    以 Google Sheet 為唯一真實來源，避免已派訂單仍被舊 worker 列成未派。
+    """Single-worker ledger cache is updated by every committed order batch.
+    Re-read ledgers only after an uncertain/failed commit, before exposing
+    state that may contain an uncommitted in-memory mutation. The monthly
+    source Sheet is still read fresh for every summary.
     """
-    if hasattr(order_event_store, "load"):
-        order_event_store.load()
-    if hasattr(line_order_store, "load"):
-        line_order_store.load()
+    if reliable_orders.dirty:
+        app.logger.info("[SUMMARY CMD] restoring confirmed order state")
+        reliable_orders.reload_after_failed_commit()
 
 
 def handle_order_v1_command(event, text):
     raw_text = text
     command_text = _strip_summary_password(raw_text)
+    # Optional explicitly marked provisional checklist; existing commands and
+    # normal order formatting are unchanged.
+    preview = bool(re.search(r"\s+暫用$", command_text))
+    if preview:
+        command_text = re.sub(r"\s+暫用$", "", command_text).strip()
     is_summary_like = bool(re.match(r"^(?:簡表|未派)(?:\s|$)", str(raw_text or "")))
     if is_summary_like:
         app.logger.info(
-            "[SUMMARY CMD] received raw=%r stripped=%r",
-            str(raw_text or "")[:300], command_text[:300],
+            "[SUMMARY CMD] received preview=%s",
+            preview,
         )
     cmd = parse_line_command(command_text)
     if cmd and cmd['command'] == 'event' and not _is_authorized_order_source(event):
@@ -1326,7 +1332,7 @@ def handle_order_v1_command(event, text):
             try:
                 line_bot_api.reply_message(
                     event.reply_token,
-                    TextSendMessage(text="簡表指令格式錯誤，請輸入：未派 9/11 9353 或 簡表 9/11 9353")
+                    TextSendMessage(text="簡表指令格式錯誤，請輸入：未派 9/11 密碼 或 簡表 9/11 密碼")
                 )
                 app.logger.info("[SUMMARY CMD] parse-fail reply success")
                 return True
@@ -1352,10 +1358,19 @@ def handle_order_v1_command(event, text):
             )
             return True
         app.logger.info("[SUMMARY CMD] password ok command=%s date=%r", cmd.get("command"), cmd.get("date"))
-        reliable_orders.drain(limit=3, budget=25)
-        if reliable_orders.report()['pending']:
+        # Do not drain or rebuild the inbox as a side effect of a read-only
+        # query. The timer/admin command handles the backlog independently.
+        # A strict checklist must not silently omit pending or uncertain orders.
+        report = reliable_orders.report()
+        incomplete = (report['pending'] or report.get('uncertain_receipts', 0)
+                      or report.get('index_refresh_pending', False))
+        if incomplete and not preview:
+            verb = "未派" if cmd["command"] == "summary_unassigned" else "簡表"
             line_bot_api.reply_message(event.reply_token, TextSendMessage(
-                text="收件匣尚有訂單等待處理，暫不產生簡表。請管理員私訊「漏單檢查」或「補處理訂單」。"))
+                text=(f"收件匣尚有訂單等待處理或收件待核對，暫不產生簡表。"
+                      f"\n已知待重試：{report['pending']} 筆；待核對收件：{report.get('uncertain_receipts', 0)} 筆。"
+                      f"\n可先查「{verb} {cmd['date']} 暫用 〈原密碼〉」取得標示不完整的暫用檢表，"
+                      "或請管理員私訊「補處理訂單」。")))
             return True
 
         # V1.6.17E：簡表需要讀 Google Sheet，可能超過 LINE reply token 的有效時間。
@@ -1375,11 +1390,10 @@ def handle_order_v1_command(event, text):
             if not target_id:
                 raise RuntimeError("無法取得 LINE 回覆目標 ID")
 
-            # V1.6.11：每次查詢前都以永久 Google Sheet 最新資料為準，
-            # 不依賴目前 Render worker 的舊記憶體快取。
-            app.logger.info("[SUMMARY CMD] refreshing order state from Google Sheet")
+            # Confirmed single-worker memory is current. Reload only after
+            # uncertain commits; avoid repeated full history scans on every query.
             _refresh_order_state_from_sheet()
-            app.logger.info("[SUMMARY CMD] refresh complete")
+            app.logger.info("[SUMMARY CMD] confirmed order state ready")
             _record_bot_usage(
                 event,
                 "未派簡表查詢" if cmd["command"] == "summary_unassigned" else "完整簡表查詢",
@@ -1413,6 +1427,17 @@ def handle_order_v1_command(event, text):
             if inbox_report['pending'] or inbox_report['counts'].get('REVIEW', 0):
                 summary = (f"⚠️ 收件匣待重試 {inbox_report['pending']} 筆、待人工確認 "
                            f"{inbox_report['counts'].get('REVIEW', 0)} 筆；本簡表可能尚未包含這些訊息。\n\n" + summary)
+            if preview:
+                summary = (f"⚠️【暫用檢表｜非完整】\n"
+                           f"已知待重試 {inbox_report['pending']} 筆、待核對收件 "
+                           f"{inbox_report.get('uncertain_receipts', 0)} 筆。"
+                           + ("收件匣索引尚未核對完成，件數可能不準確。" if inbox_report.get('index_refresh_pending') else "")
+                           + "\n可能漏單、已派／取消狀態可能未更新，請逐筆核對原表與LINE，不可當作完整派單清單。\n\n"
+                           + summary)
+            elif inbox_report.get('index_refresh_pending') or inbox_report.get('uncertain_receipts') or inbox_report['pending']:
+                # Defensive check: a strict query must not turn into an
+                # unlabelled partial checklist even if state changes.
+                raise RuntimeError("收件匣仍待核對；請改查暫用檢表或稍後再查")
             chunks = _split_line_text(summary, max_chars=4800)
             app.logger.info("[SUMMARY CMD] generated chars=%s chunks=%s seconds=%.3f", len(summary or ""), len(chunks), _summary_elapsed)
 
@@ -1468,7 +1493,10 @@ def handle_order_v1_command(event, text):
                 try:
                     line_bot_api.push_message(
                         target_id,
-                        TextSendMessage(text=f"⚠️ 簡表產生失敗：{exc}")
+                        TextSendMessage(text=(
+                            f"⚠️ Google Sheets 目前限流，請等待約 {exc.retry_after} 秒後再查。若仍失敗請通知管理員。"
+                            if isinstance(exc, SheetsBusy)
+                            else f"⚠️ 簡表產生失敗：{exc}"))
                     )
                 except Exception:
                     app.logger.exception("[SUMMARY CMD] failure push also failed")
@@ -2038,7 +2066,7 @@ def _initialize_storage():
         with _storage_lock:
             _storage_state.update(ready=True, last_error=None, next_retry=0.0)
         _log_boot_memory("after-sheet-init")
-        app.logger.warning("[STORAGE READY] orders and inbox ready build=20261231-cross-year-date-review")
+        app.logger.warning("[STORAGE READY] orders and inbox ready build=20270101-inbox-receipt-recovery")
     except Exception as exc:
         with _storage_lock:
             _storage_state.update(ready=False, last_error=type(exc).__name__, next_retry=time.monotonic() + 60)
@@ -2193,7 +2221,8 @@ def _handle_message_business(event):
     app.logger.info(
         "[LINE RX] event=%s redelivery=%s source=%s group=%s user=%s text=%r",
         event_id or "(none)", _line_is_redelivery(event), _line_source_type(event),
-        _line_group_id(event) or "-", _line_user_id(event) or "-", text[:500],
+        _line_group_id(event) or "-", _line_user_id(event) or "-",
+        "(簡表查詢，已隱藏密碼)" if re.match(r"^(?:簡表|未派)(?:\s|$)", text) else text[:500],
     )
     if event_id and event_id in _processed_webhook_event_ids:
         app.logger.info("[LINE DUPLICATE] event=%s redelivery=%s skipped=true", event_id, _line_is_redelivery(event))
@@ -2274,7 +2303,7 @@ def _handle_message_business(event):
         try:
             line_bot_api.reply_message(
                 event.reply_token,
-                TextSendMessage(text=f"訂單解析器：{PARSER_VERSION}\n訂單保護：20261231-cross-year-date-review")
+                TextSendMessage(text=f"訂單解析器：{PARSER_VERSION}\n訂單保護：20270101-inbox-receipt-recovery")
             )
         except LineBotApiError as exc:
             if "Invalid reply token" in str(exc):
@@ -2286,7 +2315,7 @@ def _handle_message_business(event):
     # V1.6.17D：簡表/未派指令優先處理。
     # 避免被訂單擷取、黑名單 Google Sheet 載入或黑名單比對提前 return。
     if re.match(r"^(?:簡表|未派)(?:\s|$)", text):
-        app.logger.info("[SUMMARY CMD] early route text=%r", text[:300])
+        app.logger.info("[SUMMARY CMD] early route")
         # V1.6.17F：簡表後續以 push_message 傳送，不需要靠 redelivery 重跑。
         # 先鎖住 event_id，避免同一事件重送後再次消耗 reply token/重複 push。
         if event_id:
@@ -2338,7 +2367,10 @@ def _reply_driver_alert(event, text):
         load_driver_lists()
     except Exception:
         app.logger.exception("[DRIVER ALERT] list refresh failed")
-        if not blocked_list and not special_notes:
+        # A successfully loaded cache may legitimately be empty. On a
+        # temporary quota denial, keep using that known snapshot rather
+        # than treating an empty but valid list as never loaded.
+        if not blocked_list and not special_notes and not _sheet_cache.get("loaded_at"):
             raise
     for check in (check_name, check_plate, check_phone, check_account):
         result = check(text)
@@ -2424,12 +2456,19 @@ def _admin_inbox_command(event, text):
             message = str(exc)
         line_bot_api.reply_message(event.reply_token, TextSendMessage(text=message))
         return True
-    if text == "補處理訂單":
-        reliable_orders.drain(limit=3, refresh=True)
-    else:
-        reliable_orders.refresh()
+    try:
+        if text == "補處理訂單":
+            reliable_orders.drain(limit=3, refresh=False)
+        elif reliable_orders.refresh_needed:
+            reliable_orders.refresh()
+    except SheetsBusy as exc:
+        line_bot_api.reply_message(event.reply_token, TextSendMessage(
+            text=f"Google Sheets 限流中，請等待約 {exc.retry_after} 秒再操作；已收件資料未刪除。"))
+        return True
     report = reliable_orders.report()
     lines = ["訂單收件匣", f"待重試：{report['pending']}",
+             f"待核對收件：{report.get('uncertain_receipts', 0)}",
+             f"索引：{'待重新核對' if report.get('index_refresh_pending') else '已核對'}",
              f"待人工確認：{report['counts'].get('REVIEW', 0)}",
              f"已完成：{report['counts'].get('DONE', 0)}",
              "待確認事件 ID（最多20筆）：", *report['review_event_ids'],
@@ -2446,7 +2485,7 @@ def replay_orders():
     if not _storage_available():
         return {"error": "storage_not_ready"}, 503, {"Retry-After": "60"}
     try:
-        reliable_orders.drain(limit=3, budget=25, refresh=True)
+        reliable_orders.drain(limit=3, budget=25, refresh=False)
         return reliable_orders.report(), 200
     except Exception:
         app.logger.exception("[INBOX REPLAY FAILED]")
@@ -2459,21 +2498,18 @@ def handle_message(event):
     text = event.message.text.strip()
     if _admin_inbox_command(event, text):
         return
+    # Informational requests cannot mutate orders. Do not append them into
+    # the inbox or run pending jobs just to answer a query. They still use
+    # existing password/admin checks, usage logs and local duplicate checks.
+    if _is_informational_command(text):
+        _reliable_skip_capture = True
+        try:
+            return _handle_message_business(event)
+        finally:
+            _reliable_skip_capture = False
     if not _is_authorized_order_source(event):
         return _handle_message_business(event)
-    command = _is_informational_command(text)
-    eid, new = reliable_orders.receive(event, command=command)
-    if command:
-        # Queries carry no order writes and must not be replayed with old tokens.
-        if new:
-            if re.match(r"^(?:簡表|未派)(?:\s|$)", text):
-                reliable_orders.drain(limit=3, budget=25)
-                if reliable_orders.report()['pending']:
-                    line_bot_api.reply_message(event.reply_token, TextSendMessage(
-                        text="收件匣尚有訂單等待處理；請管理員先私訊「補處理訂單」及「漏單檢查」，避免取得尚未完整的簡表。"))
-                    return
-            return _handle_message_business(event)
-        return
+    eid, new = reliable_orders.receive(event)
     # Receive durably first, then warn without waiting for old pending orders.
     alert_sent = _reply_driver_alert(event, text)
     results = reliable_orders.drain(limit=3, budget=25)

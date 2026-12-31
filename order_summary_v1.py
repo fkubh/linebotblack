@@ -13,7 +13,7 @@ time, passenger count and current dispatch state.
 
 from __future__ import annotations
 
-PARSER_VERSION = "V1.6.18-20261231-cross-year"
+PARSER_VERSION = "V1.6.19-20270101-inbox-hotfix"
 
 import argparse
 import html
